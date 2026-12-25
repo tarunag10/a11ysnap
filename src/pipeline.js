@@ -16,7 +16,31 @@ import {
   stopSpinner,
 } from "./utils/logger.js";
 
-export async function runPipeline(config) {
+export async function runPipeline(config, deps = {}) {
+  const {
+    chromium: chromiumImpl = chromium,
+    autoCrawl: autoCrawlImpl = autoCrawl,
+    discoverFromSitemap: discoverFromSitemapImpl = discoverFromSitemap,
+    discoverFromFile: discoverFromFileImpl = discoverFromFile,
+    auditPage: auditPageImpl = auditPage,
+    captureScreenshots: captureScreenshotsImpl = captureScreenshots,
+    generateHtmlReport: generateHtmlReportImpl = generateHtmlReport,
+    generateJsonReport: generateJsonReportImpl = generateJsonReport,
+    logger = {},
+  } = deps;
+
+  const log = {
+    info,
+    success,
+    warn,
+    error,
+    debug,
+    startSpinner,
+    stopSpinner,
+    blank: () => console.log(""),
+    ...logger,
+  };
+
   const {
     url,
     depth,
@@ -33,42 +57,47 @@ export async function runPipeline(config) {
   } = config;
 
   // --- Phase 1: URL Discovery ---
-  info("Phase 1: Discovering URLs...");
-  const browser = await chromium.launch();
+  log.info("Phase 1: Discovering URLs...");
+  let browser;
   let urls;
 
   try {
+    browser = await chromiumImpl.launch();
+
     if (urlsFile) {
-      urls = await discoverFromFile(urlsFile);
-      info(`Loaded ${urls.length} URLs from file`);
+      urls = await discoverFromFileImpl(urlsFile);
+      log.info(`Loaded ${urls.length} URLs from file`);
     } else if (sitemap) {
-      urls = await discoverFromSitemap(sitemap);
-      info(`Found ${urls.length} URLs from sitemap`);
+      urls = await discoverFromSitemapImpl(sitemap);
+      log.info(`Found ${urls.length} URLs from sitemap`);
     } else {
       const crawlContext = await browser.newContext();
       const crawlPage = await crawlContext.newPage();
-      urls = await autoCrawl(url, crawlPage, {
-        maxDepth: depth,
-        maxPages,
-        origin: url,
-      });
-      await crawlContext.close();
+      try {
+        urls = await autoCrawlImpl(url, crawlPage, {
+          maxDepth: depth,
+          maxPages,
+          origin: url,
+        });
+      } finally {
+        await crawlContext.close();
+      }
     }
 
     if (urls.length === 0) {
-      error("No pages found to audit.");
+      log.error("No pages found to audit.");
       await browser.close();
-      process.exit(2);
+      return 2;
     }
 
     // Enforce max pages
     if (urls.length > maxPages) {
-      warn(`Limiting to ${maxPages} pages (found ${urls.length})`);
+      log.warn(`Limiting to ${maxPages} pages (found ${urls.length})`);
       urls = urls.slice(0, maxPages);
     }
 
     // --- Phase 2: Audit ---
-    info(`Phase 2: Auditing ${urls.length} pages (concurrency: ${concurrency})...`);
+    log.info(`Phase 2: Auditing ${urls.length} pages (concurrency: ${concurrency})...`);
     const results = [];
     const chunks = [];
     for (let i = 0; i < urls.length; i += concurrency) {
@@ -76,14 +105,14 @@ export async function runPipeline(config) {
     }
 
     let completed = 0;
-    const spinner = startSpinner(`Auditing 0/${urls.length} pages`);
+    const spinner = log.startSpinner(`Auditing 0/${urls.length} pages`);
 
     for (const chunk of chunks) {
       const promises = chunk.map(async (pageUrl) => {
         const context = await browser.newContext();
         const page = await context.newPage();
         try {
-          const result = await auditPage(page, pageUrl, {
+          const result = await auditPageImpl(page, pageUrl, {
             level,
             timeout,
             screenshots,
@@ -92,12 +121,12 @@ export async function runPipeline(config) {
           });
 
           if (screenshots) {
-            await captureScreenshots(page, result, outputDir);
+            await captureScreenshotsImpl(page, result, outputDir);
           }
 
           return result;
         } catch (err) {
-          warn(`Failed to audit ${pageUrl}: ${err.message}`);
+          log.warn(`Failed to audit ${pageUrl}: ${err.message}`);
           return {
             url: pageUrl,
             timestamp: new Date().toISOString(),
@@ -118,41 +147,44 @@ export async function runPipeline(config) {
       spinner.text = `Auditing ${completed}/${urls.length} pages`;
     }
 
-    stopSpinner();
-    success(`Audited ${results.length} pages`);
+    log.stopSpinner();
+    log.success(`Audited ${results.length} pages`);
 
     // --- Phase 3: Report ---
-    info("Phase 3: Generating report...");
+    log.info("Phase 3: Generating report...");
     await mkdir(outputDir, { recursive: true });
 
     if (format === "html" || format === "both") {
-      const html = await generateHtmlReport(results, outputDir, level);
+      const html = await generateHtmlReportImpl(results, outputDir, level);
       const htmlPath = path.join(outputDir, "report.html");
       await writeFile(htmlPath, html, "utf-8");
-      success(`HTML report: ${htmlPath}`);
+      log.success(`HTML report: ${htmlPath}`);
     }
 
     if (format === "json" || format === "both") {
-      const json = generateJsonReport(results);
+      const json = generateJsonReportImpl(results);
       const jsonPath = path.join(outputDir, "report.json");
       await writeFile(jsonPath, json, "utf-8");
-      success(`JSON report: ${jsonPath}`);
+      log.success(`JSON report: ${jsonPath}`);
     }
 
     // Summary
     const totalViolations = results.reduce((sum, r) => sum + r.violations.length, 0);
     const pagesWithIssues = results.filter((r) => r.violations.length > 0).length;
 
-    console.log("");
-    info(`Summary: ${totalViolations} violations across ${pagesWithIssues}/${results.length} pages`);
+    log.blank();
+    log.info(`Summary: ${totalViolations} violations across ${pagesWithIssues}/${results.length} pages`);
 
     await browser.close();
 
     return totalViolations > 0 ? 1 : 0;
   } catch (err) {
-    await browser.close();
-    error(`Pipeline failed: ${err.message}`);
-    debug(err.stack);
+    log.stopSpinner();
+    if (browser) {
+      await browser.close();
+    }
+    log.error(`Pipeline failed: ${err.message}`);
+    log.debug(err.stack);
     return 2;
   }
 }
